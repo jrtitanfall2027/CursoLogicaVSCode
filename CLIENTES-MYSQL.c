@@ -168,6 +168,42 @@ static void string_to_field(char *out, size_t out_size, const char *in)
     memcpy(out, in, length);
 }
 
+static int normalize_document(char *out, size_t out_size,
+                              const char *in, size_t in_size,
+                              int allow_empty)
+{
+    size_t i;
+    size_t length = 0;
+
+    for (i = 0; i < in_size && in[i] != '\0'; ++i) {
+        unsigned char ch = (unsigned char)in[i];
+        if (ch == ' ' || ch == '.' || ch == '-' || ch == '/')
+            continue;
+        if (ch < '0' || ch > '9' || length + 1 >= out_size) {
+            set_error("Use telefone com 9, CPF com 11 ou CNPJ com 14 digitos");
+            return -1;
+        }
+        out[length++] = (char)ch;
+    }
+    out[length] = '\0';
+    if (allow_empty && length == 0)
+        return 0;
+    if (length != 9 && length != 11 && length != 14) {
+        set_error("Use telefone com 9, CPF com 11 ou CNPJ com 14 digitos");
+        return -1;
+    }
+    return (int)length;
+}
+
+static int bind_document(SQLHANDLE stmt, SQLUSMALLINT position,
+                         char *document, SQLLEN *length)
+{
+    *length = (SQLLEN)strlen(document);
+    return success(api_bind_parameter(
+        stmt, position, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
+        (SQLULEN)*length, 0, document, 15, length));
+}
+
 static void clear_secret(char *secret)
 {
     volatile char *p = secret;
@@ -218,6 +254,106 @@ static int bind_text(SQLHANDLE stmt, SQLUSMALLINT position,
     return success(api_bind_parameter(
         stmt, position, SQL_PARAM_INPUT, SQL_C_CHAR, SQL_VARCHAR,
         column_size, 0, value, capacity, length));
+}
+
+static int column_exists(const char *table, const char *column)
+{
+    SQLHANDLE stmt;
+    SQLRETURN rc;
+    SQLLEN table_length;
+    SQLLEN column_length;
+    SQLLEN value_length = 0;
+    char count_text[16];
+    size_t table_name_length = strlen(table);
+    size_t name_length = strlen(column);
+
+    stmt = prepare_statement(
+        "SELECT COUNT(*) FROM information_schema.columns "
+        "WHERE table_schema = DATABASE() "
+        "AND table_name = ? AND column_name = ?");
+    if (stmt == NULL)
+        return -1;
+    table_length = (SQLLEN)table_name_length;
+    column_length = (SQLLEN)name_length;
+    if (!success(api_bind_parameter(stmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
+            SQL_VARCHAR, (SQLULEN)table_name_length, 0,
+            (SQLPOINTER)table, (SQLLEN)table_name_length + 1,
+            &table_length)) ||
+        !success(api_bind_parameter(stmt, 2, SQL_PARAM_INPUT, SQL_C_CHAR,
+            SQL_VARCHAR, (SQLULEN)name_length, 0, (SQLPOINTER)column,
+            (SQLLEN)name_length + 1, &column_length))) {
+        get_error(SQL_HANDLE_STMT, stmt);
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    rc = api_execute(stmt);
+    if (!success(rc)) {
+        get_error(SQL_HANDLE_STMT, stmt);
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    rc = api_fetch(stmt);
+    if (!success(rc)) {
+        get_error(SQL_HANDLE_STMT, stmt);
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    memset(count_text, 0, sizeof(count_text));
+    if (!success(api_get_data(stmt, 1, SQL_C_CHAR, count_text,
+                              sizeof(count_text), &value_length))) {
+        get_error(SQL_HANDLE_STMT, stmt);
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    api_free_handle(SQL_HANDLE_STMT, stmt);
+    return atoi(count_text) > 0;
+}
+
+static int ensure_column(const char *column, const char *definition)
+{
+    char sql[192];
+    int sql_length;
+    int exists = column_exists("clientes_documentos", column);
+
+    if (exists < 0)
+        return -1;
+    if (exists)
+        return 0;
+
+    sql_length = snprintf(sql, sizeof(sql),
+                          "ALTER TABLE clientes_documentos "
+                          "ADD COLUMN `%s` %s", column, definition);
+    if (sql_length < 0 || (size_t)sql_length >= sizeof(sql)) {
+        set_error("Database column definition is too long");
+        return -1;
+    }
+    return success(execute_direct(sql)) ? 0 : -1;
+}
+
+static int ensure_document_id(void)
+{
+    int exists = column_exists("clientes_documentos", "id");
+
+    if (exists < 0)
+        return -1;
+    if (exists)
+        return 0;
+    return success(execute_direct(
+        "ALTER TABLE clientes_documentos "
+        "DROP PRIMARY KEY, "
+        "MODIFY COLUMN cpf CHAR(11) NULL, "
+        "ADD COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT "
+        "PRIMARY KEY FIRST, "
+        "ADD UNIQUE KEY uq_clientes_documentos_cpf (cpf)")) ? 0 : -1;
+}
+
+static int get_text_column(SQLHANDLE stmt, SQLUSMALLINT column,
+                           char *out, size_t out_size,
+                           SQLLEN *value_length)
+{
+    memset(out, 0, out_size);
+    return success(api_get_data(stmt, column, SQL_C_CHAR, out,
+                                 (SQLLEN)out_size, value_length));
 }
 
 static int append_password(char *out, size_t capacity, size_t *used,
@@ -341,25 +477,130 @@ int mysql_connect(char *host_field, char *port_field,
         ") CHARACTER SET utf8mb4"))) {
         return -1;
     }
+    if (!success(execute_direct(
+        "CREATE TABLE IF NOT EXISTS clientes_telefone_migrados ("
+        "telefone CHAR(9) NOT NULL PRIMARY KEY"
+        ") CHARACTER SET utf8mb4"))) {
+        return -1;
+    }
+    if (!success(execute_direct(
+        "CREATE TABLE IF NOT EXISTS clientes_documentos ("
+        "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,"
+        "cpf CHAR(11) NULL UNIQUE,"
+        "cnpj CHAR(14) NULL UNIQUE,"
+        "telefone_legado VARCHAR(20) NULL UNIQUE,"
+        "nome VARCHAR(30) NOT NULL,"
+        "email VARCHAR(40) NOT NULL"
+        ") CHARACTER SET utf8mb4"))) {
+        return -1;
+    }
+    if (ensure_document_id() != 0 ||
+        ensure_column("telefone_legado", "VARCHAR(20) NULL UNIQUE") != 0 ||
+        ensure_column("telefone_fixo", "VARCHAR(15) NULL") != 0 ||
+        ensure_column("celular", "VARCHAR(15) NULL") != 0 ||
+        ensure_column("residencial_rua", "VARCHAR(40) NULL") != 0 ||
+        ensure_column("residencial_bairro", "VARCHAR(30) NULL") != 0 ||
+        ensure_column("residencial_cidade", "VARCHAR(30) NULL") != 0 ||
+        ensure_column("residencial_estado", "CHAR(2) NULL") != 0 ||
+        ensure_column("comercial_rua", "VARCHAR(40) NULL") != 0 ||
+        ensure_column("comercial_bairro", "VARCHAR(30) NULL") != 0 ||
+        ensure_column("comercial_cidade", "VARCHAR(30) NULL") != 0 ||
+        ensure_column("comercial_estado", "CHAR(2) NULL") != 0) {
+        return -1;
+    }
+    if (!success(execute_direct(
+        "INSERT IGNORE INTO clientes_documentos "
+        "(telefone_legado, nome, email) "
+        "SELECT CAST(c.telefone AS CHAR), c.nome, c.email "
+        "FROM clientes c LEFT JOIN clientes_telefone_migrados m "
+        "ON m.telefone = c.telefone "
+        "WHERE c.telefone IS NOT NULL AND TRIM(c.telefone) <> '' "
+        "AND m.telefone IS NULL"))) {
+        return -1;
+    }
+    if (!success(execute_direct(
+        "INSERT IGNORE INTO clientes_telefone_migrados (telefone) "
+        "SELECT telefone FROM clientes "
+        "WHERE telefone IS NOT NULL AND TRIM(telefone) <> ''"))) {
+        return -1;
+    }
     return 0;
 }
 
-int mysql_insert(char *phone_field, char *name_field, char *email_field)
+int mysql_insert(char *cpf_field, char *cnpj_field,
+                 char *phone_field, char *mobile_field,
+                 char *name_field, char *email_field,
+                 char *res_street_field, char *res_neighborhood_field,
+                 char *res_city_field, char *res_state_field,
+                 char *com_street_field, char *com_neighborhood_field,
+                 char *com_city_field, char *com_state_field)
 {
     SQLHANDLE stmt = prepare_statement(
-        "INSERT INTO clientes (telefone, nome, email) VALUES (?, ?, ?)");
+        "INSERT INTO clientes_documentos (cpf, cnpj, telefone_fixo, "
+        "celular, nome, email, residencial_rua, residencial_bairro, "
+        "residencial_cidade, residencial_estado, comercial_rua, "
+        "comercial_bairro, comercial_cidade, comercial_estado) "
+        "VALUES (?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, "
+        "NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), "
+        "NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''))");
     SQLRETURN rc;
-    SQLLEN phone_length, name_length, email_length;
-    char phone[10], name[31], email[41];
+    SQLLEN lengths[14];
+    char cpf[15], cnpj[15], phone[16], mobile[16], name[31], email[41];
+    char res_street[41], res_neighborhood[31], res_city[31], res_state[3];
+    char com_street[41], com_neighborhood[31], com_city[31], com_state[3];
+    int document_length;
 
     if (stmt == NULL)
         return -1;
-    field_to_string(phone, sizeof(phone), phone_field, 9);
+    document_length = normalize_document(
+        cpf, sizeof(cpf), cpf_field, 14, 0);
+    if (document_length < 0)
+        goto invalid_document;
+    if (document_length != 11) {
+        set_error("CPF deve ter 11 digitos");
+        goto invalid_document;
+    }
+    document_length = normalize_document(
+        cnpj, sizeof(cnpj), cnpj_field, 18, 1);
+    if (document_length < 0)
+        goto invalid_document;
+    if (document_length != 0 && document_length != 14) {
+        set_error("CNPJ deve ter 14 digitos");
+        goto invalid_document;
+    }
     field_to_string(name, sizeof(name), name_field, 30);
     field_to_string(email, sizeof(email), email_field, 40);
-    if (!bind_text(stmt, 1, phone, 9, 9, &phone_length) ||
-        !bind_text(stmt, 2, name, 30, 30, &name_length) ||
-        !bind_text(stmt, 3, email, 40, 40, &email_length)) {
+    field_to_string(phone, sizeof(phone), phone_field, 15);
+    field_to_string(mobile, sizeof(mobile), mobile_field, 15);
+    field_to_string(res_street, sizeof(res_street), res_street_field, 40);
+    field_to_string(res_neighborhood, sizeof(res_neighborhood),
+                    res_neighborhood_field, 30);
+    field_to_string(res_city, sizeof(res_city), res_city_field, 30);
+    field_to_string(res_state, sizeof(res_state), res_state_field, 2);
+    field_to_string(com_street, sizeof(com_street), com_street_field, 40);
+    field_to_string(com_neighborhood, sizeof(com_neighborhood),
+                    com_neighborhood_field, 30);
+    field_to_string(com_city, sizeof(com_city), com_city_field, 30);
+    field_to_string(com_state, sizeof(com_state), com_state_field, 2);
+    if (!bind_text(stmt, 1, cpf, sizeof(cpf), 11, &lengths[0]) ||
+        !bind_text(stmt, 2, cnpj, sizeof(cnpj), 14, &lengths[1]) ||
+        !bind_text(stmt, 3, phone, sizeof(phone), 15, &lengths[2]) ||
+        !bind_text(stmt, 4, mobile, sizeof(mobile), 15, &lengths[3]) ||
+        !bind_text(stmt, 5, name, sizeof(name), 30, &lengths[4]) ||
+        !bind_text(stmt, 6, email, sizeof(email), 40, &lengths[5]) ||
+        !bind_text(stmt, 7, res_street, sizeof(res_street), 40,
+                   &lengths[6]) ||
+        !bind_text(stmt, 8, res_neighborhood, sizeof(res_neighborhood), 30,
+                   &lengths[7]) ||
+        !bind_text(stmt, 9, res_city, sizeof(res_city), 30, &lengths[8]) ||
+        !bind_text(stmt, 10, res_state, sizeof(res_state), 2, &lengths[9]) ||
+        !bind_text(stmt, 11, com_street, sizeof(com_street), 40,
+                   &lengths[10]) ||
+        !bind_text(stmt, 12, com_neighborhood, sizeof(com_neighborhood), 30,
+                   &lengths[11]) ||
+        !bind_text(stmt, 13, com_city, sizeof(com_city), 30,
+                   &lengths[12]) ||
+        !bind_text(stmt, 14, com_state, sizeof(com_state), 2, &lengths[13])) {
         get_error(SQL_HANDLE_STMT, stmt);
         api_free_handle(SQL_HANDLE_STMT, stmt);
         return -1;
@@ -372,21 +613,46 @@ int mysql_insert(char *phone_field, char *name_field, char *email_field)
     }
     api_free_handle(SQL_HANDLE_STMT, stmt);
     return 0;
+
+invalid_document:
+    api_free_handle(SQL_HANDLE_STMT, stmt);
+    return -1;
 }
 
-int mysql_find(char *phone_field, char *name_field, char *email_field)
+int mysql_find(char *document_field,
+               char *cpf_field, char *cnpj_field, char *legacy_phone_field,
+               char *phone_field, char *mobile_field,
+               char *name_field, char *email_field,
+               char *res_street_field, char *res_neighborhood_field,
+               char *res_city_field, char *res_state_field,
+               char *com_street_field, char *com_neighborhood_field,
+               char *com_city_field, char *com_state_field)
 {
     SQLHANDLE stmt = prepare_statement(
-        "SELECT nome, email FROM clientes WHERE telefone = ?");
+        "SELECT cpf, cnpj, telefone_legado, telefone_fixo, celular, "
+        "nome, email, "
+        "residencial_rua, residencial_bairro, residencial_cidade, "
+        "residencial_estado, comercial_rua, comercial_bairro, "
+        "comercial_cidade, comercial_estado FROM clientes_documentos "
+        "WHERE cpf = ? OR cnpj = ? OR telefone_legado = ?");
     SQLRETURN rc;
-    SQLLEN phone_length = 9, value_length = 0;
-    char phone[10], name[31], email[41];
+    SQLLEN document_length, value_length = 0;
+    char document[15], cpf[12], cnpj[15], legacy_phone[21];
+    char phone[16], mobile[16];
+    char name[31], email[41];
+    char res_street[41], res_neighborhood[31], res_city[31], res_state[3];
+    char com_street[41], com_neighborhood[31], com_city[31], com_state[3];
 
     if (stmt == NULL)
         return -1;
-    field_to_string(phone, sizeof(phone), phone_field, 9);
-    if (!success(api_bind_parameter(stmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
-            SQL_VARCHAR, 9, 0, phone, 9, &phone_length))) {
+    if (normalize_document(document, sizeof(document),
+                           document_field, 18, 0) < 0) {
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    if (!bind_document(stmt, 1, document, &document_length) ||
+        !bind_document(stmt, 2, document, &document_length) ||
+        !bind_document(stmt, 3, document, &document_length)) {
         get_error(SQL_HANDLE_STMT, stmt);
         api_free_handle(SQL_HANDLE_STMT, stmt);
         return -1;
@@ -407,40 +673,144 @@ int mysql_find(char *phone_field, char *name_field, char *email_field)
         api_free_handle(SQL_HANDLE_STMT, stmt);
         return -1;
     }
-    memset(name, 0, sizeof(name));
-    memset(email, 0, sizeof(email));
-    if (!success(api_get_data(stmt, 1, SQL_C_CHAR, name,
-                              sizeof(name), &value_length)) ||
-        !success(api_get_data(stmt, 2, SQL_C_CHAR, email,
-                              sizeof(email), &value_length))) {
+    if (!get_text_column(stmt, 1, cpf, sizeof(cpf), &value_length) ||
+        !get_text_column(stmt, 2, cnpj, sizeof(cnpj), &value_length) ||
+        !get_text_column(stmt, 3, legacy_phone, sizeof(legacy_phone),
+                         &value_length) ||
+        !get_text_column(stmt, 4, phone, sizeof(phone), &value_length) ||
+        !get_text_column(stmt, 5, mobile, sizeof(mobile), &value_length) ||
+        !get_text_column(stmt, 6, name, sizeof(name), &value_length) ||
+        !get_text_column(stmt, 7, email, sizeof(email), &value_length) ||
+        !get_text_column(stmt, 8, res_street, sizeof(res_street),
+                         &value_length) ||
+        !get_text_column(stmt, 9, res_neighborhood, sizeof(res_neighborhood),
+                         &value_length) ||
+        !get_text_column(stmt, 10, res_city, sizeof(res_city),
+                         &value_length) ||
+        !get_text_column(stmt, 11, res_state, sizeof(res_state),
+                         &value_length) ||
+        !get_text_column(stmt, 12, com_street, sizeof(com_street),
+                         &value_length) ||
+        !get_text_column(stmt, 13, com_neighborhood, sizeof(com_neighborhood),
+                         &value_length) ||
+        !get_text_column(stmt, 14, com_city, sizeof(com_city),
+                         &value_length) ||
+        !get_text_column(stmt, 15, com_state, sizeof(com_state),
+                         &value_length)) {
         get_error(SQL_HANDLE_STMT, stmt);
         api_free_handle(SQL_HANDLE_STMT, stmt);
         return -1;
     }
+    string_to_field(cpf_field, 14, cpf);
+    string_to_field(cnpj_field, 18, cnpj);
+    string_to_field(legacy_phone_field, 20, legacy_phone);
+    string_to_field(phone_field, 15, phone);
+    string_to_field(mobile_field, 15, mobile);
     string_to_field(name_field, 30, name);
     string_to_field(email_field, 40, email);
+    string_to_field(res_street_field, 40, res_street);
+    string_to_field(res_neighborhood_field, 30, res_neighborhood);
+    string_to_field(res_city_field, 30, res_city);
+    string_to_field(res_state_field, 2, res_state);
+    string_to_field(com_street_field, 40, com_street);
+    string_to_field(com_neighborhood_field, 30, com_neighborhood);
+    string_to_field(com_city_field, 30, com_city);
+    string_to_field(com_state_field, 2, com_state);
     api_free_handle(SQL_HANDLE_STMT, stmt);
     return 0;
 }
 
-int mysql_update(char *phone_field, char *name_field, char *email_field)
+int mysql_update(char *document_field,
+                 char *cpf_field, char *cnpj_field,
+                 char *phone_field, char *mobile_field,
+                 char *name_field, char *email_field,
+                 char *res_street_field, char *res_neighborhood_field,
+                 char *res_city_field, char *res_state_field,
+                 char *com_street_field, char *com_neighborhood_field,
+                 char *com_city_field, char *com_state_field)
 {
     SQLHANDLE stmt = prepare_statement(
-        "UPDATE clientes SET nome = ?, email = ? WHERE telefone = ?");
+        "UPDATE clientes_documentos SET "
+        "cpf = NULLIF(?, ''), cnpj = NULLIF(?, ''), "
+        "telefone_fixo = NULLIF(?, ''), celular = NULLIF(?, ''), "
+        "nome = ?, email = ?, "
+        "residencial_rua = NULLIF(?, ''), "
+        "residencial_bairro = NULLIF(?, ''), "
+        "residencial_cidade = NULLIF(?, ''), "
+        "residencial_estado = NULLIF(?, ''), "
+        "comercial_rua = NULLIF(?, ''), "
+        "comercial_bairro = NULLIF(?, ''), "
+        "comercial_cidade = NULLIF(?, ''), "
+        "comercial_estado = NULLIF(?, '') "
+        "WHERE cpf = ? OR cnpj = ? OR telefone_legado = ?");
     SQLRETURN rc;
-    char phone[10], name[31], email[41];
-    SQLLEN name_length, email_length, phone_length = 9;
+    char document[15], cpf[15], cnpj[15], phone[16], mobile[16];
+    char name[31], email[41];
+    char res_street[41], res_neighborhood[31], res_city[31], res_state[3];
+    char com_street[41], com_neighborhood[31], com_city[31], com_state[3];
+    SQLLEN lengths[17];
+    int key_length, cpf_length, cnpj_length;
 
     if (stmt == NULL)
         return -1;
-    field_to_string(phone, sizeof(phone), phone_field, 9);
+    key_length = normalize_document(
+        document, sizeof(document), document_field, 18, 0);
+    if (key_length < 0) {
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    cpf_length = normalize_document(cpf, sizeof(cpf), cpf_field, 14, 1);
+    if (cpf_length < 0 ||
+        (cpf_length != 0 && cpf_length != 11) ||
+        (cpf_length == 0 && key_length != 9)) {
+        set_error("CPF obrigatorio e deve ter 11 digitos");
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    cnpj_length = normalize_document(cnpj, sizeof(cnpj), cnpj_field, 18, 1);
+    if (cnpj_length < 0 || (cnpj_length != 0 && cnpj_length != 14)) {
+        set_error("CNPJ deve ter 14 digitos");
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    if (cpf_length == 0)
+        cpf[0] = '\0';
+    if (cnpj_length == 0)
+        cnpj[0] = '\0';
+    field_to_string(phone, sizeof(phone), phone_field, 15);
+    field_to_string(mobile, sizeof(mobile), mobile_field, 15);
     field_to_string(name, sizeof(name), name_field, 30);
     field_to_string(email, sizeof(email), email_field, 40);
-    if (!bind_text(stmt, 1, name, 30, 30, &name_length) ||
-        !bind_text(stmt, 2, email, 40, 40, &email_length) ||
-    !success(api_bind_parameter(stmt, 3, SQL_PARAM_INPUT, SQL_C_CHAR,
-                                SQL_VARCHAR, 9, 0, phone, 9,
-                                &phone_length))) {
+    field_to_string(res_street, sizeof(res_street), res_street_field, 40);
+    field_to_string(res_neighborhood, sizeof(res_neighborhood),
+                    res_neighborhood_field, 30);
+    field_to_string(res_city, sizeof(res_city), res_city_field, 30);
+    field_to_string(res_state, sizeof(res_state), res_state_field, 2);
+    field_to_string(com_street, sizeof(com_street), com_street_field, 40);
+    field_to_string(com_neighborhood, sizeof(com_neighborhood),
+                    com_neighborhood_field, 30);
+    field_to_string(com_city, sizeof(com_city), com_city_field, 30);
+    field_to_string(com_state, sizeof(com_state), com_state_field, 2);
+    if (!bind_text(stmt, 1, cpf, sizeof(cpf), 11, &lengths[0]) ||
+        !bind_text(stmt, 2, cnpj, sizeof(cnpj), 14, &lengths[1]) ||
+        !bind_text(stmt, 3, phone, sizeof(phone), 15, &lengths[2]) ||
+        !bind_text(stmt, 4, mobile, sizeof(mobile), 15, &lengths[3]) ||
+        !bind_text(stmt, 5, name, sizeof(name), 30, &lengths[4]) ||
+        !bind_text(stmt, 6, email, sizeof(email), 40, &lengths[5]) ||
+        !bind_text(stmt, 7, res_street, sizeof(res_street), 40, &lengths[6]) ||
+        !bind_text(stmt, 8, res_neighborhood, sizeof(res_neighborhood), 30,
+                   &lengths[7]) ||
+        !bind_text(stmt, 9, res_city, sizeof(res_city), 30, &lengths[8]) ||
+        !bind_text(stmt, 10, res_state, sizeof(res_state), 2, &lengths[9]) ||
+        !bind_text(stmt, 11, com_street, sizeof(com_street), 40,
+                   &lengths[10]) ||
+        !bind_text(stmt, 12, com_neighborhood, sizeof(com_neighborhood), 30,
+                   &lengths[11]) ||
+        !bind_text(stmt, 13, com_city, sizeof(com_city), 30, &lengths[12]) ||
+        !bind_text(stmt, 14, com_state, sizeof(com_state), 2, &lengths[13]) ||
+        !bind_document(stmt, 15, document, &lengths[14]) ||
+        !bind_document(stmt, 16, document, &lengths[15]) ||
+        !bind_document(stmt, 17, document, &lengths[16])) {
         get_error(SQL_HANDLE_STMT, stmt);
         api_free_handle(SQL_HANDLE_STMT, stmt);
         return -1;
@@ -452,19 +822,25 @@ int mysql_update(char *phone_field, char *name_field, char *email_field)
     return success(rc) ? 0 : -1;
 }
 
-int mysql_delete(char *phone_field)
+int mysql_delete(char *document_field)
 {
     SQLHANDLE stmt = prepare_statement(
-        "DELETE FROM clientes WHERE telefone = ?");
+        "DELETE FROM clientes_documentos "
+        "WHERE cpf = ? OR cnpj = ? OR telefone_legado = ?");
     SQLRETURN rc;
-    SQLLEN phone_length = 9, rows = 0;
-    char phone[10];
+    SQLLEN document_length, rows = 0;
+    char document[15];
 
     if (stmt == NULL)
         return -1;
-    field_to_string(phone, sizeof(phone), phone_field, 9);
-    if (!success(api_bind_parameter(stmt, 1, SQL_PARAM_INPUT, SQL_C_CHAR,
-            SQL_VARCHAR, 9, 0, phone, 9, &phone_length))) {
+    if (normalize_document(document, sizeof(document),
+                           document_field, 18, 0) < 0) {
+        api_free_handle(SQL_HANDLE_STMT, stmt);
+        return -1;
+    }
+    if (!bind_document(stmt, 1, document, &document_length) ||
+        !bind_document(stmt, 2, document, &document_length) ||
+        !bind_document(stmt, 3, document, &document_length)) {
         get_error(SQL_HANDLE_STMT, stmt);
         api_free_handle(SQL_HANDLE_STMT, stmt);
         return -1;
@@ -494,8 +870,13 @@ int mysql_list_start(void)
         return -1;
     }
     rc = api_exec_direct(list_handle,
-        (SQLCHAR *)"SELECT telefone, nome, email FROM clientes "
-                   "ORDER BY telefone", SQL_NTS);
+        (SQLCHAR *)"SELECT cpf, cnpj, telefone_legado, telefone_fixo, "
+                   "celular, nome, email, "
+                   "residencial_rua, residencial_bairro, "
+                   "residencial_cidade, residencial_estado, "
+                   "comercial_rua, comercial_bairro, "
+                   "comercial_cidade, comercial_estado "
+                   "FROM clientes_documentos ORDER BY cpf", SQL_NTS);
     if (!success(rc)) {
         get_error(SQL_HANDLE_STMT, list_handle);
         api_free_handle(SQL_HANDLE_STMT, list_handle);
@@ -505,11 +886,21 @@ int mysql_list_start(void)
     return 0;
 }
 
-int mysql_list_next(char *phone_field, char *name_field, char *email_field)
+int mysql_list_next(char *cpf_field, char *cnpj_field,
+                    char *legacy_phone_field,
+                    char *phone_field, char *mobile_field,
+                    char *name_field, char *email_field,
+                    char *res_street_field, char *res_neighborhood_field,
+                    char *res_city_field, char *res_state_field,
+                    char *com_street_field, char *com_neighborhood_field,
+                    char *com_city_field, char *com_state_field)
 {
     SQLRETURN rc;
     SQLLEN value_length = 0;
-    char phone[10], name[31], email[41];
+    char cpf[12], cnpj[15], legacy_phone[21], phone[16], mobile[16];
+    char name[31], email[41];
+    char res_street[41], res_neighborhood[31], res_city[31], res_state[3];
+    char com_street[41], com_neighborhood[31], com_city[31], com_state[3];
 
     if (list_handle == NULL) {
         set_error("Client report is not open");
@@ -522,21 +913,48 @@ int mysql_list_next(char *phone_field, char *name_field, char *email_field)
         get_error(SQL_HANDLE_STMT, list_handle);
         return -1;
     }
-    memset(phone, 0, sizeof(phone));
-    memset(name, 0, sizeof(name));
-    memset(email, 0, sizeof(email));
-    if (!success(api_get_data(list_handle, 1, SQL_C_CHAR, phone,
-                              sizeof(phone), &value_length)) ||
-        !success(api_get_data(list_handle, 2, SQL_C_CHAR, name,
-                              sizeof(name), &value_length)) ||
-        !success(api_get_data(list_handle, 3, SQL_C_CHAR, email,
-                              sizeof(email), &value_length))) {
+    if (!get_text_column(list_handle, 1, cpf, sizeof(cpf), &value_length) ||
+        !get_text_column(list_handle, 2, cnpj, sizeof(cnpj), &value_length) ||
+        !get_text_column(list_handle, 3, legacy_phone, sizeof(legacy_phone),
+                         &value_length) ||
+        !get_text_column(list_handle, 4, phone, sizeof(phone), &value_length) ||
+        !get_text_column(list_handle, 5, mobile, sizeof(mobile), &value_length) ||
+        !get_text_column(list_handle, 6, name, sizeof(name), &value_length) ||
+        !get_text_column(list_handle, 7, email, sizeof(email), &value_length) ||
+        !get_text_column(list_handle, 8, res_street, sizeof(res_street),
+                         &value_length) ||
+        !get_text_column(list_handle, 9, res_neighborhood,
+                         sizeof(res_neighborhood), &value_length) ||
+        !get_text_column(list_handle, 10, res_city, sizeof(res_city),
+                         &value_length) ||
+        !get_text_column(list_handle, 11, res_state, sizeof(res_state),
+                         &value_length) ||
+        !get_text_column(list_handle, 12, com_street, sizeof(com_street),
+                         &value_length) ||
+        !get_text_column(list_handle, 13, com_neighborhood,
+                         sizeof(com_neighborhood), &value_length) ||
+        !get_text_column(list_handle, 14, com_city, sizeof(com_city),
+                         &value_length) ||
+        !get_text_column(list_handle, 15, com_state, sizeof(com_state),
+                         &value_length)) {
         get_error(SQL_HANDLE_STMT, list_handle);
         return -1;
     }
-    string_to_field(phone_field, 9, phone);
+    string_to_field(cpf_field, 14, cpf);
+    string_to_field(cnpj_field, 18, cnpj);
+    string_to_field(legacy_phone_field, 20, legacy_phone);
+    string_to_field(phone_field, 15, phone);
+    string_to_field(mobile_field, 15, mobile);
     string_to_field(name_field, 30, name);
     string_to_field(email_field, 40, email);
+    string_to_field(res_street_field, 40, res_street);
+    string_to_field(res_neighborhood_field, 30, res_neighborhood);
+    string_to_field(res_city_field, 30, res_city);
+    string_to_field(res_state_field, 2, res_state);
+    string_to_field(com_street_field, 40, com_street);
+    string_to_field(com_neighborhood_field, 30, com_neighborhood);
+    string_to_field(com_city_field, 30, com_city);
+    string_to_field(com_state_field, 2, com_state);
     return 0;
 }
 

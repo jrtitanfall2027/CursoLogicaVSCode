@@ -10,6 +10,21 @@ REQUISITOS PARA USAR O MYSQL
 4. Ao iniciar, informe a senha da aplicacao e depois a senha do MySQL.
    A senha do MySQL e solicitada sem exibicao e nao e gravada pelo programa.
 
-O programa conecta a localhost:3306 como root. Na primeira conexao, cria
-o banco clientes_db e a tabela clientes, se ainda nao existirem. A tabela
-comeca vazia; CLIENTES.DAT permanece intacto e nao e importado.
+O programa conecta a localhost:3306 como root. Cria o banco clientes_db e a
+tabela clientes_documentos quando necessario. A tabela armazena CPF
+(obrigatorio), CNPJ (opcional), telefones, nome, email e enderecos residencial
+e comercial. Telefones e enderecos sao opcionais; CNPJ pode ficar em branco.
+CPF e CNPJ sao salvos somente com digitos; cada documento pode identificar
+apenas um cadastro. Assim, um CNPJ ja vinculado a outro CPF impede a inclusao.
+No formulario, deixe o CNPJ em branco e use Tab para seguir sem informa-lo.
+
+Ao conectar, o programa adiciona as colunas que estiverem faltando em
+clientes_documentos e copia os registros antigos de clientes, sem remover
+nem alterar a tabela de origem. Telefone, nome e email sao copiados;
+telefone_legado guarda o telefone antigo, e CPF/CNPJ ficam vazios para
+preenchimento posterior. A copia e repetivel sem criar duplicatas.
+Registros antigos podem ser encontrados pelo telefone legado e completados
+pelo menu Alterar. Os cadastros que ja estavam em clientes_documentos tambem
+sao mantidos; seus novos campos ficam vazios.
+
+CLIENTES.DAT permanece intacto.
