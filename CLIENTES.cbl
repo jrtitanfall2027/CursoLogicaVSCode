@@ -2,7 +2,7 @@
        PROGRAM-ID.  CLIENTES.
       *********************************
       * OBJETIVO:  SISTEMA DE GESTAO DE CLIENTES
-      * AUTHOR  :  REGINNALDO JUNIOR 
+      * AUTHOR  :  REGINALDO JUNIOR 
       * DATA    :  25/11/2026 
       *********************************
        ENVIRONMENT DIVISION.
