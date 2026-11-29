@@ -1,0 +1,39 @@
+REQUISITOS PARA USAR O MYSQL
+
+1. Mantenha o servico MySQL Server em execucao.
+2. Instale o MySQL Connector/ODBC 8.0 de 32 bits (x86), com o driver
+   Unicode. O CLIENTES.exe compilado neste projeto e de 32 bits.
+   O driver ODBC de 64 bits nao sera encontrado pelo executavel.
+3. Execute COMPILAR-CLIENTES.bat para gerar o CLIENTES.exe. Esse comando
+   usa chamadas estaticas para incluir a ponte C do MySQL; nao substitua
+   por uma compilacao simples de CLIENTES.cbl.
+4. Ao iniciar, informe a senha da aplicacao e depois a senha do MySQL.
+   A senha do MySQL e solicitada sem exibicao e nao e gravada pelo programa.
+
+O programa conecta a localhost:3306 como root. Cria o banco clientes_db e as
+tabelas clientes_documentos, PESSOA_FISICA e MEI quando necessario.
+PESSOA_FISICA guarda CPF, nome e data de nascimento; MEI guarda CNPJ,
+titular, nome fantasia, razao social e data de abertura, com chave estrangeira
+para PESSOA_FISICA. A tabela clientes_documentos continua armazenando os
+telefones, email e enderecos residencial e comercial. Telefones e enderecos
+sao opcionais; CNPJ pode ficar em branco.
+Digite CPF/CNPJ com ou sem pontuacao: a tela completa automaticamente os
+separadores ao terminar o preenchimento. O CPF fica no formato
+123.456.789-00 e o CNPJ em 12.345.678/0001-99. O banco grava os documentos
+somente com digitos; os digitos verificadores sao validados e documentos
+repetidos sao rejeitados pela aplicacao e pelas restricoes de unicidade do
+MySQL.
+Informe as datas como DD/MM/YYYY; o programa converte para o formato MySQL
+AAAA-MM-DD ao gravar e as apresenta no formato DD/MM/YYYY ao consultar.
+No formulario, deixe o CNPJ em branco e use Tab para seguir sem informa-lo.
+
+Ao conectar, o programa adiciona as colunas que estiverem faltando em
+clientes_documentos e copia os registros antigos de clientes, sem remover
+nem alterar a tabela de origem. Telefone, nome e email sao copiados;
+telefone_legado guarda o telefone antigo, e CPF/CNPJ ficam vazios para
+preenchimento posterior. A copia e repetivel sem criar duplicatas.
+Registros antigos podem ser encontrados pelo telefone legado e completados
+pelo menu Alterar. Os cadastros que ja estavam em clientes_documentos tambem
+sao mantidos; seus novos campos ficam vazios.
+
+CLIENTES.DAT permanece intacto.

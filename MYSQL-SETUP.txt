@@ -10,13 +10,30 @@ REQUISITOS PARA USAR O MYSQL
 4. Ao iniciar, informe a senha da aplicacao e depois a senha do MySQL.
    A senha do MySQL e solicitada sem exibicao e nao e gravada pelo programa.
 
-O programa conecta a localhost:3306 como root. Cria o banco clientes_db e a
-tabela clientes_documentos quando necessario. A tabela armazena CPF
-(obrigatorio), CNPJ (opcional), telefones, nome, email e enderecos residencial
-e comercial. Telefones e enderecos sao opcionais; CNPJ pode ficar em branco.
-CPF e CNPJ sao salvos somente com digitos; cada documento pode identificar
-apenas um cadastro. Assim, um CNPJ ja vinculado a outro CPF impede a inclusao.
+O programa conecta a localhost:3306 como root. Cria o banco clientes_db e as
+tabelas clientes_documentos, PESSOA_FISICA e MEI quando necessario.
+PESSOA_FISICA guarda CPF, nome e data de nascimento; MEI guarda CNPJ,
+titular, nome fantasia, razao social e data de abertura, com chave estrangeira
+para PESSOA_FISICA. A tabela clientes_documentos continua armazenando os
+telefones, email e enderecos residencial e comercial. Telefones e enderecos
+sao opcionais; CNPJ pode ficar em branco.
+Digite CPF/CNPJ com ou sem pontuacao: a tela completa automaticamente os
+separadores ao terminar o preenchimento. O CPF fica no formato
+123.456.789-00 e o CNPJ em 12.345.678/0001-99. O banco grava os documentos
+somente com digitos; os digitos verificadores sao validados e documentos
+repetidos sao rejeitados pela aplicacao e pelas restricoes de unicidade do
+MySQL.
+Informe oito digitos no formato DDMMAAAA, por exemplo, 10012001 para
+10/01/2001. As barras aparecem automaticamente; o programa converte para o
+formato MySQL AAAA-MM-DD ao gravar e exibe DD/MM/YYYY ao consultar.
 No formulario, deixe o CNPJ em branco e use Tab para seguir sem informa-lo.
+Nos campos de telefone do cadastro e da alteracao, digite somente numeros:
+8 digitos para telefone fixo e 9 para celular. O DDD fica em branco e e
+opcional; parenteses e hifen aparecem automaticamente. O MySQL recebe somente
+os digitos informados, incluindo o DDD se preenchido.
+O Relatorio em Disco gera RELATO.TXT em duas linhas por cliente: identificacao
+na primeira e email/telefones na segunda, com largura adequada para A4. Para
+imprimir, selecione papel A4, orientacao paisagem e fonte monoespacada.
 
 Ao conectar, o programa adiciona as colunas que estiverem faltando em
 clientes_documentos e copia os registros antigos de clientes, sem remover
